@@ -1,30 +1,25 @@
 # Claw Machine
 
-A self-hosted job orchestrator for [Claude Code](https://claude.ai/code). Run AI coding tasks in isolated Docker containers with git-backed workspaces, pipelines, schedules, and a web dashboard.
+A Rust service for scheduling and running [Claude Code](https://claude.ai/code) jobs. An Axum API accepts work, Redis holds the queue and workers run jobs locally or in Docker. A Flutter dashboard shows results, logs and Git-backed workspaces.
 
-```
-CLI / API / Cron / Webhooks
-        |
-   Axum REST API ──> Redis Queue ──> Workers
-        |                                |
-   Flutter Dashboard         Docker Sandbox Containers
-                                         |
-                              Git-backed Workspaces
+## Follow a job
+
+[Trace one request through the system](WALKTHROUGH.md), from priority selection and worker dispatch to retries and pipeline completion. You can run the model tests with stable Rust and Cargo, without a Claude account or a running service.
+
+```sh
+cargo test --locked -p claw-models --lib
 ```
 
-## Why Claw Machine?
+| Component | What to inspect |
+| --- | --- |
+| [Redis queue](crates/claw-redis/src/jobs.rs) | How two workers compete for pending jobs and how retries return to the queue |
+| [Worker](crates/claw-worker/src/executor.rs) | Selection between local and Docker execution, streaming output and cancellation |
+| [Pipelines](crates/claw-worker/src/pipeline_runner.rs) | Passing results between steps and releasing a workspace at completion |
+| [Dashboard](flutter_ui) | Job status, workspace history, chat and schedules |
 
-- **Interactive chat with infinite memory** — Each user gets a persistent AI colleague that maintains its own notebook, learns your preferences, tracks your projects, and develops genuine understanding over time. Unlike typical AI memory (flat fact extraction), the system uses a cognitive pipeline that reflects on conversations, anticipates your needs, and consolidates knowledge while idle — like a colleague who thinks about your work between meetings.
-- **Docker isolation** — Every job runs in its own sandbox container with memory, CPU, and network limits. No job can affect the host or other jobs.
-- **Git-backed workspaces** — Workspaces are versioned with git. Fork workspaces, revert to any commit, create snapshots, and track full history.
-- **Pipelines** — Chain jobs together. Each step passes context to the next. Results from step 1 become input for step 2.
-- **Schedules** — Run jobs on cron schedules. Generate daily reports, run nightly analysis, poll APIs on intervals.
-- **Real-time streaming** — Watch Claude work in real-time via the web dashboard. Logs stream as they're produced.
-- **Web dashboard** — Manage everything from a browser: submit jobs, browse workspace files, chat with Claude, view reports, download results.
+## Docker setup
 
-## Install (Production)
-
-Requires Docker and Claude Code authenticated on the host (or an Anthopic API Key).
+Requires Docker and Claude Code authenticated on the host (or an Anthropic API Key).
 
 ```bash
 # Authenticate Claude Code (one-time)
@@ -44,9 +39,9 @@ Dashboard opens at `http://<your-ip>`.
 
 ## How It Works
 
-### Docker Isolation
+### Docker execution
 
-Every job runs inside a disposable Docker container:
+In Docker mode, a worker can start a disposable job container. Local mode runs a subprocess on the worker host. Set the backend explicitly for each deployment.
 
 ```
 Worker Container                  Sandbox Container (per job)
@@ -66,7 +61,7 @@ Each sandbox container gets:
 - **CPU limit** (default 2.0 cores)
 - **PID limit** (256, prevents fork bombs)
 - **Network mode** (bridge for API access, or none for full isolation)
-- **Workspace mount** — only the job's workspace directory is visible
+- **Workspace mount** — review the configured workspace and credential mounts
 - **Claude auth** — host credentials mounted read-write
 
 The worker runs as root (for Docker socket access) but sandbox containers run as the authenticated user (non-root). Claude Code refuses `--dangerously-skip-permissions` as root, so this is enforced.
@@ -131,66 +126,11 @@ Run jobs on cron schedules:
 
 The scheduler checks every 30 seconds and fires jobs when due. Deduplication prevents overlapping runs — if the previous job is still running, the next fire is skipped.
 
-### Interactive Chat with Infinite Memory
+### Session memory
 
-Each user gets a persistent AI assistant that **never forgets**. Chat naturally, and the system builds a lasting understanding of who you are, what you're working on, and how you like to work.
+Chat sessions can persist information between runs. The worker assembles context for the next message, keeps structured notes in a workspace and stores [per-user notebook entries in Redis](crates/claw-redis/src/memory.rs). This can help restore context when a container is recycled. It also means that deleting a chat may leave notebook entries intact.
 
-```
-You: Can you help me fix the auth bug Alice found?
-
-Claude: I remember — Alice flagged the JWT refresh issue last Tuesday (see
-.notebook/topics/authentication.md). You chose JWT over sessions three weeks
-ago because of the microservice architecture. Let me look at the token
-rotation code...
-```
-
-**Why we can do this better than anyone else:**
-
-Most AI memory systems are limited to prompt injection — they prepend facts to the system prompt and hope for the best. Claw Machine controls the **entire execution environment**. We own the workspace filesystem, the CLAUDE.md file, the Docker container, and the background processing pipeline. This gives us three levers nobody else has:
-
-1. **We rewrite CLAUDE.md before every message.** Claude Code re-reads it on each invocation. We dynamically assemble it with temporal context, the user's profile, importance-scored memories, and anticipation notes. Claude doesn't experience this as "retrieval" — it experiences it as innate knowledge.
-
-2. **The workspace is the brain.** Claude reads and writes `.notebook/` files naturally — the same way it already knows how to use files. We persist those files to Redis between sessions and restore them on demand. Claude's memory isn't a database it queries; it's a notebook on its desk.
-
-3. **We run background processes between messages.** After each exchange, a cognitive pipeline extracts knowledge. On idle, a consolidation pass refines and synthesizes. No other chat system thinks while you're away.
-
-**How it works:**
-
-The chat runs Claude Code in persistent Docker session containers with `--continue` for native conversation context. Between messages, the system maintains a three-tier memory architecture:
-
-```
-┌─────────────────────────────────────────────────┐
-│  Tier 1: CLAUDE.md — rewritten every message    │
-│  Temporal context, user profile, top memories   │
-├─────────────────────────────────────────────────┤
-│  Tier 2: .notebook/ — workspace files           │
-│  Structured notes Claude reads and writes       │
-├─────────────────────────────────────────────────┤
-│  Tier 3: Redis — full message archive           │
-│  Summaries, mood history, anticipation          │
-└─────────────────────────────────────────────────┘
-```
-
-**The notebook** — Claude maintains structured notes like a real colleague: `about-user.md`, `active-projects.md`, `decisions.md`, `people.md`, `timeline.md`, and topic-specific deep notes. These persist across sessions and survive chat deletion.
-
-**Cognitive pipeline** — After each message, a background process analyzes the exchange in four stages: extract facts, connect to existing knowledge, assess conversation mood, and anticipate what you'll need next. Results are injected into the next message's context.
-
-**Container restart recovery** — When the Docker container is recycled, the system detects it and injects a "Previously On..." narrative so Claude picks up seamlessly. The notebook is restored from Redis, and the dynamic CLAUDE.md provides full context.
-
-**Temporal awareness** — Claude knows today's date, how long you've been chatting, when your last session was, and upcoming deadlines from your timeline.
-
-**What makes this different from other AI memory systems:**
-
-| Feature | Typical AI Memory | Claw Machine |
-|---------|-------------------|--------------|
-| Storage | Flat key-value facts | Structured notebook (decisions, people, projects, timeline) |
-| Context | Static system prompt | Dynamic CLAUDE.md rewritten every message with time-aware context |
-| Memory source | System extracts facts | Bidirectional — Claude writes notes + system extracts + idle consolidation refines |
-| Between messages | Nothing | Consolidation pass: merge notes, synthesize understanding, archive stale entries |
-| After downtime | Context lost | "Previously On..." narrative recap with zero disruption |
-| Session deletion | Memory lost | Notebook survives — it's per-user, not per-session |
-
-See [Documents/PersonalAI.md](Documents/PersonalAI.md) for the full architecture.
+The [personal AI design document](Documents/PersonalAI.md) describes the intended memory lifecycle. Treat the stored notebook and any conversation archives as user data.
 
 ## Dashboard
 
@@ -283,7 +223,7 @@ Most configuration is managed from the **Settings** screen in the dashboard. Env
 |----------|---------|---------|
 | `CLAW_REDIS_URL` | `redis://127.0.0.1:6379` | Redis connection |
 | `CLAW_API_PORT` | `8080` | API server port |
-| `CLAW_EXECUTION_BACKEND` | `docker` | `local` or `docker` |
+| `CLAW_EXECUTION_BACKEND` | Set explicitly | `local` or `docker`. Startup and dispatch have different fallbacks when settings are unavailable. |
 | `CLAW_DATA_DIR` | `~/.claw-data` | Workspace data directory |
 | `CLAW_WORKER_CONCURRENCY` | `1` | Parallel jobs per worker |
 
